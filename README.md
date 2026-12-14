@@ -2,6 +2,8 @@
 
 Kode R untuk skripsi Program Studi Statistika, Universitas AKPRIND Indonesia. Penelitian ini memprediksi arah candle harian XAU/USD (bullish atau bearish) dengan empat model individual (regresi logistik, random forest, SVM, dan XGBoost) dan tiga ensemble (hard voting, soft voting, dan stacking). Setiap model diuji dengan pendekatan static dan adaptive pada tiga skenario awal data latih.
 
+**Halaman web hasil analisis:** https://ronaldinoaldi-byte.github.io/skripsi-xauusd/ (dibuat dari `docs/index.html`)
+
 ## Isi repositori
 
 | Berkas / folder | Isi |
