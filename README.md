@@ -1,0 +1,26 @@
+# Analisis Skripsi: Prediksi Arah Pergerakan Harga Harian XAU/USD
+
+Kode R untuk skripsi Program Studi Statistika, Universitas AKPRIND Indonesia. Penelitian ini memprediksi arah candle harian XAU/USD (bullish atau bearish) dengan empat model individual (regresi logistik, random forest, SVM, dan XGBoost) dan tiga ensemble (hard voting, soft voting, dan stacking). Setiap model diuji dengan pendekatan static dan adaptive pada tiga skenario awal data latih.
+
+## Isi repositori
+
+| Berkas / folder | Isi |
+|---|---|
+| `Analisis_Skripsi_XAUUSD_Harian_v7_Permutasi.Rmd` | Seluruh kode analisis, Langkah 1–14, dengan urutan yang sama dengan Bab IV |
+| `Data_Mentah_Skripsi_XAUUSD_Harian.xlsx` | Data harian XAU/USD, EUR/USD, USD/JPY (MetaTrader 5) dan imbal hasil riil US Treasury |
+| `hasil_v7/Hasil_Analisis_Skripsi_XAUUSD.xlsx` | Semua tabel hasil, satu sheet per tabel |
+| `hasil_v7/hasil_analisis.rds` | Tabel hasil dalam format R |
+| `hasil_v7/gambar/` | Grafik Bab IV (PNG, 300 dpi) |
+
+## Cara menjalankan
+
+1. Buka `data analisis.Rproj` di RStudio (R 4.5.0).
+2. Pasang paket sekali saja:
+
+   ```r
+   install.packages(c("readxl", "TTR", "zoo", "ranger", "e1071", "xgboost",
+                      "pROC", "ggplot2", "knitr", "rmarkdown", "openxlsx"))
+   ```
+
+3. Buka berkas Rmd, lalu pilih **Run All** (Ctrl+Alt+R) atau **Knit**.
+4. Hasil tersimpan di folder `hasil_v7/`. Seed acak ditetapkan di dalam kode, jadi hasilnya dapat diulang.

@@ -1,0 +1,1645 @@
+---
+title: "Analisis Skripsi: Prediksi Arah Pergerakan Harga Harian XAU/USD"
+author: "Defaullo Andrean Ronaldino Benge (231064018)"
+date: "`r format(Sys.Date(), '%d-%m-%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4)
+```
+
+# Petunjuk
+
+**Cara menjalankan**
+
+1. Taruh berkas ini satu folder dengan `Data_Mentah_Skripsi_XAUUSD_Harian.xlsx`.
+2. Pasang paket sekali saja dengan perintah di Langkah 0 (jalankan di Console).
+3. Tekan **Knit**. Seluruh proses memakan waktu sekitar 10 menit.
+4. Semua tabel tersimpan dalam satu berkas Excel `hasil_v7/Hasil_Analisis_Skripsi_XAUUSD.xlsx`
+   (satu lembar untuk setiap tabel) dan grafik di folder `hasil_v7/gambar` (PNG).
+
+**Urutan langkah** mengikuti urutan subbab pada Bab IV:
+
+| Langkah | Isi | Subbab |
+|---|---|---|
+| 0 | Persiapan: paket dan fungsi bantu | – |
+| 1 | Input dan audit data | 4.1.1 |
+| 2 | Statistik deskriptif log return dan volatilitas | 4.1.2 |
+| 3 | Pembentukan variabel X dan Y, distribusi Y, dan statistik deskriptif X | 4.2 |
+| 4 | Pembagian data (skenario A, B, C), standardisasi, lipatan validasi silang, dan VIF | 4.3 |
+| 5 | Perubahan distribusi: PSI, uji Kolmogorov-Smirnov, dan kelompok volatilitas | 4.4 |
+| 6 | Model individual satu per satu: LR, RF, SVM, XGBoost | 4.5 |
+| 7 | Ensemble satu per satu: hard voting, soft voting, stacking | 4.6.1–4.6.3 |
+| 8 | Perbandingan semua model, model pembanding, dan uji ensemble vs individual | 4.6.4 |
+| 9 | Uji permutasi MCC | 4.7 |
+| 10 | Pengaruh awal periode data latih (uji antarskenario) | 4.8 |
+| 11 | Static vs adaptive: uji berpasangan, akurasi bergulir, kelompok volatilitas | 4.9 |
+| 12 | Variabel: uji Wald, uji rasio kemungkinan, odds ratio, variable importance, SHAP, uji kepekaan | 4.10 |
+| 13 | Ilustrasi evaluasi ekonomi | 4.11 |
+| 14 | Ringkasan dan penyimpanan hasil | – |
+
+---
+
+# Langkah 0. Persiapan
+
+Pasang paket **sekali saja** (salin ke Console R 4.5.0):
+
+```r
+install.packages(c("readxl", "TTR", "zoo", "ranger", "e1071", "xgboost",
+                   "pROC", "ggplot2", "knitr", "rmarkdown", "openxlsx"))
+```
+
+```{r paket}
+library(readxl)    # membaca Excel
+library(TTR)       # indikator ATR dan MACD
+library(zoo)       # perhitungan bergulir (rolling)
+library(ranger)    # random forest
+library(e1071)     # SVM
+library(xgboost)   # XGBoost
+library(pROC)      # ROC-AUC
+library(ggplot2)   # grafik
+library(knitr)     # tabel di laporan
+library(openxlsx)  # menyimpan tabel ke Excel
+
+set.seed(42)       # supaya hasil selalu sama
+alpha  <- 0.05     # taraf signifikansi
+B_perm <- 9999     # banyaknya pengacakan pada uji permutasi
+
+dir.create("hasil_v7/gambar", recursive = TRUE, showWarnings = FALSE)
+```
+
+Fungsi bantu yang dipakai berulang kali:
+
+```{r fungsi-bantu}
+# Semua tabel dikumpulkan di sini, lalu disimpan ke satu berkas Excel pada Langkah 14
+tabel_excel <- list()
+simpan_tabel <- function(tabel, nama) {
+  tabel_excel[[nama]] <<- tabel
+}
+
+# Simpan grafik ke PNG (lebar 14 cm = lebar teks halaman skripsi)
+simpan_gambar <- function(grafik, nama, tinggi = 4) {
+  ggsave(paste0("hasil_v7/gambar/", nama, ".png"), grafik, width = 5.5, height = tinggi, dpi = 300)
+}
+
+# Tema grafik: latar putih, huruf serif, warna kontras agar tetap terbaca bila dicetak hitam-putih
+tema <- theme_bw(base_family = "serif", base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+warna_pendekatan <- c("Static" = "#0B3C8C", "Adaptive" = "#D55E00")
+
+# Keputusan uji
+keputusan <- function(p) ifelse(p < alpha, "Tolak H0", "Gagal tolak H0")
+
+# Matthews correlation coefficient (MCC)
+mcc <- function(aktual, prediksi) {
+  TP <- sum(aktual == 1 & prediksi == 1)
+  TN <- sum(aktual == 0 & prediksi == 0)
+  FP <- sum(aktual == 0 & prediksi == 1)
+  FN <- sum(aktual == 1 & prediksi == 0)
+  penyebut <- sqrt(as.numeric(TP + FP) * (TP + FN) * (TN + FP) * (TN + FN))
+  if (penyebut == 0) return(0)
+  (TP * TN - FP * FN) / penyebut
+}
+
+# Log loss: hanya dipakai sebagai kriteria memilih hiperparameter (subbab 2.3.7)
+log_loss <- function(aktual, peluang) {
+  peluang <- pmin(pmax(peluang, 1e-6), 1 - 1e-6)
+  -mean(aktual * log(peluang) + (1 - aktual) * log(1 - peluang))
+}
+
+# Matriks konfusi dari Y aktual (0/1) dan peluang bullish (ambang 0,5)
+matriks_konfusi <- function(aktual, peluang) {
+  table(Aktual = factor(aktual, levels = c(1, 0)),
+        Prediksi = factor(ifelse(peluang > 0.5, 1, 0), levels = c(1, 0)))
+}
+
+# Ukuran kinerja (subbab 2.5.4) dari Y aktual (0/1) dan peluang bullish
+hitung_metrik <- function(aktual, peluang, ada_peluang = TRUE) {
+  prediksi <- ifelse(peluang > 0.5, 1, 0)
+  TP <- sum(aktual == 1 & prediksi == 1); TN <- sum(aktual == 0 & prediksi == 0)
+  FP <- sum(aktual == 0 & prediksi == 1); FN <- sum(aktual == 1 & prediksi == 0)
+  recall       <- TP / (TP + FN)
+  spesifisitas <- TN / (TN + FP)
+  presisi      <- ifelse(TP + FP > 0, TP / (TP + FP), 0)
+  data.frame(n = length(aktual), TP, FN, FP, TN,
+             Akurasi = (TP + TN) / length(aktual),
+             Balanced_accuracy = (recall + spesifisitas) / 2,
+             MCC = mcc(aktual, prediksi),
+             ROC_AUC = if (ada_peluang) as.numeric(auc(aktual, peluang, levels = c(0, 1), direction = "<", quiet = TRUE)) else NA,
+             Presisi = presisi, Recall = recall,
+             F1 = ifelse(presisi + recall > 0, 2 * presisi * recall / (presisi + recall), 0))
+}
+kolom_tampil <- c("Model", "Skenario", "Pendekatan", "Akurasi", "Balanced_accuracy", "MCC", "ROC_AUC")
+```
+
+---
+
+# Langkah 1. Input dan audit data (subbab 4.1.1)
+
+**Yang dilakukan:** membaca 4 lembar Excel, lalu memeriksa periode, duplikasi, nilai hilang,
+konsistensi OHLC, selang antarhari, spread, dan kecocokan tanggal antardata.
+
+```{r langkah-1}
+file_data <- "Data_Mentah_Skripsi_XAUUSD_Harian.xlsx"
+
+emas  <- as.data.frame(read_excel(file_data, sheet = "XAUUSD_D1"))
+eur   <- as.data.frame(read_excel(file_data, sheet = "EURUSD_D1"))
+jpy   <- as.data.frame(read_excel(file_data, sheet = "USDJPY_D1"))
+yield <- as.data.frame(read_excel(file_data, sheet = "Imbal_Hasil_Riil"))
+
+emas$Tanggal  <- as.Date(emas$Tanggal)
+eur$Tanggal   <- as.Date(eur$Tanggal)
+jpy$Tanggal   <- as.Date(jpy$Tanggal)
+yield$Tanggal <- as.Date(yield$Tanggal)
+
+# urutkan dari tanggal paling lama
+emas  <- emas[order(emas$Tanggal), ]
+eur   <- eur[order(eur$Tanggal), ]
+jpy   <- jpy[order(jpy$Tanggal), ]
+yield <- yield[order(yield$Tanggal), ]
+
+head(emas, 3)
+
+n <- nrow(emas)
+selang <- as.numeric(diff(emas$Tanggal))
+ohlc_salah <- emas$High < pmax(emas$Open, emas$Close) | emas$Low > pmin(emas$Open, emas$Close)
+
+audit <- data.frame(
+  Pemeriksaan = c("Jumlah hari", "Tanggal awal", "Tanggal akhir", "Tanggal ganda", "Nilai hilang",
+                  "OHLC tidak konsisten", "Selang 1 hari", "Selang 3 hari (akhir pekan)",
+                  "Selang lain (hari libur)", "Median spread (poin)", "Maksimum spread (poin)",
+                  "Candle doji", "Hari tanpa data EUR/USD", "Hari tanpa data USD/JPY"),
+  Hasil = c(n, format(min(emas$Tanggal)), format(max(emas$Tanggal)),
+            sum(duplicated(emas$Tanggal)), sum(is.na(emas)), sum(ohlc_salah),
+            sum(selang == 1), sum(selang == 3), sum(!selang %in% c(1, 3)),
+            median(emas$Spread_median_poin), max(emas$Spread_median_poin), sum(emas$Close == emas$Open),
+            sum(!emas$Tanggal %in% eur$Tanggal), sum(!emas$Tanggal %in% jpy$Tanggal)))
+kable(audit, caption = "Audit data")
+simpan_tabel(audit, "1_audit_data")
+```
+
+---
+
+# Langkah 2. Statistik deskriptif log return dan volatilitas (subbab 4.1.2)
+
+## 2a. Statistik per tahun dan statistik log return
+
+Kemencengan dan kurtosis dihitung dengan persamaan (21) di Bab II.
+
+```{r langkah-2a}
+emas$log_return <- c(NA, diff(log(emas$Close)))
+emas$bullish    <- as.integer(emas$Close > emas$Open)
+emas$tahun      <- format(emas$Tanggal, "%Y")
+
+kemencengan <- function(r) { rc <- r - mean(r); mean(rc^3) / mean(rc^2)^1.5 }
+kurtosis    <- function(r) { rc <- r - mean(r); mean(rc^4) / mean(rc^2)^2 }
+
+per_tahun <- data.frame()
+for (th in unique(emas$tahun)) {
+  z <- emas[emas$tahun == th, ]
+  r_th <- na.omit(z$log_return)
+  per_tahun <- rbind(per_tahun, data.frame(
+    Tahun = th, Jumlah_hari = nrow(z), Persen_bullish = 100 * mean(z$bullish),
+    Rata_rata = mean(r_th), Simpangan_baku = sd(r_th), Kemencengan = kemencengan(r_th),
+    Kurtosis = kurtosis(r_th), Minimum = min(r_th), Maksimum = max(r_th),
+    Close_awal = z$Close[1], Close_akhir = z$Close[nrow(z)]))
+}
+kable(per_tahun, digits = 4, caption = "Statistik log return per tahun")
+simpan_tabel(per_tahun, "2_statistik_per_tahun")
+
+r <- diff(log(emas$Close))     # log return harian
+statistik_r <- data.frame(
+  Statistik = c("n", "Rata-rata", "Simpangan baku", "Kemencengan", "Kurtosis", "Kurtosis berlebih",
+                "Minimum", "Maksimum", "Persen hari bullish"),
+  Nilai = c(length(r), mean(r), sd(r), kemencengan(r), kurtosis(r), kurtosis(r) - 3,
+            min(r), max(r), 100 * mean(emas$bullish)))
+kable(statistik_r, digits = 6, caption = "Statistik log return harian seluruh periode")
+simpan_tabel(statistik_r, "2_statistik_log_return")
+
+cat("Tanggal log return terendah :", format(emas$Tanggal[which.min(emas$log_return)]), "\n")
+cat("Tanggal log return tertinggi:", format(emas$Tanggal[which.max(emas$log_return)]), "\n")
+```
+
+## 2b. Grafik log return harian dan volatilitas 20 hari
+
+```{r langkah-2b, fig.height = 5}
+emas$vol20_persen <- 100 * rollapplyr(emas$log_return, 20, sd, fill = NA)
+
+data_grafik_r <- rbind(
+  data.frame(Tanggal = emas$Tanggal, Nilai = 100 * emas$log_return, Panel = "(a) Log return harian (%)"),
+  data.frame(Tanggal = emas$Tanggal, Nilai = emas$vol20_persen,     Panel = "(b) Simpangan baku log return 20 hari (%)"))
+g_return <- ggplot(na.omit(data_grafik_r), aes(Tanggal, Nilai)) +
+  geom_line(colour = "#0B3C8C", linewidth = 0.4) +
+  facet_wrap(~ Panel, ncol = 1, scales = "free_y") +
+  labs(x = "Tanggal", y = NULL) + tema
+g_return
+simpan_gambar(g_return, "IV_1_log_return_volatilitas", tinggi = 4.8)
+```
+
+## 2c. Grafik harga penutupan harian
+
+```{r langkah-2c, fig.height = 3.5}
+g_harga <- ggplot(emas, aes(Tanggal, Close)) +
+  geom_line(colour = "#0B3C8C", linewidth = 0.5) +
+  labs(x = "Tanggal", y = "Harga penutupan (USD/troy ounce)") + tema
+g_harga
+simpan_gambar(g_harga, "IV_harga_penutupan", tinggi = 3.2)
+```
+
+---
+
+# Langkah 3. Pembentukan variabel X dan Y (subbab 4.2)
+
+* **Y** = arah pergerakan harga hari t+1: 1 jika Close > Open (bullish), 0 jika tidak.
+* **X** = 20 variabel yang hanya memakai data sampai hari t (Tabel III.5).
+
+## 3a. 12 variabel teknikal
+
+```{r langkah-3a}
+O  <- emas$Open
+H  <- emas$High
+L  <- emas$Low
+C  <- emas$Close
+TV <- as.numeric(emas$TickVolume)
+
+# fungsi bantu
+sd_bergulir <- function(x, w) rollapplyr(x, w, sd, fill = NA)              # SD w hari terakhir
+momentum    <- function(k) c(rep(NA, k), log(C[(k + 1):n] / C[1:(n - k)]))  # ln(C_t / C_(t-k))
+
+logret   <- c(NA, diff(log(C)))
+mom2     <- momentum(2)
+mom5     <- momentum(5)
+mom10    <- momentum(10)
+mom20    <- momentum(20)
+vol20    <- sd_bergulir(logret, 20)
+volratio <- sd_bergulir(logret, 5) / vol20
+atr14rel <- ATR(cbind(H, L, C), n = 14, maType = "SMA")[, "atr"] / C
+macd     <- MACD(C, nFast = 12, nSlow = 26, nSig = 9, maType = "EMA")[, "macd"] / C
+rentang  <- ifelse(H - L == 0, NA, H - L)
+losh     <- (pmin(O, C) - L) / rentang
+relvol   <- TV / rollmeanr(TV, 20, fill = NA)
+dlogvol  <- c(NA, diff(log(TV)))
+```
+
+## 3b. 8 variabel eksogen
+
+* Kurs: harga penutupan terakhir yang tersedia pada tanggal emas.
+* Imbal hasil riil: nilai bertanggal **sebelum** hari t.
+
+```{r langkah-3b}
+# EUR/USD dan USD/JPY pada tanggal emas
+pos_eur <- findInterval(emas$Tanggal, eur$Tanggal)
+pos_jpy <- findInterval(emas$Tanggal, jpy$Tanggal)
+pos_eur[pos_eur == 0] <- NA
+pos_jpy[pos_jpy == 0] <- NA
+EURUSD <- eur$Close[pos_eur]
+USDJPY <- jpy$Close[pos_jpy]
+
+perubahan_log <- function(v, k) c(rep(NA, k), log(v[(k + 1):n] / v[1:(n - k)]))
+eur_ret   <- perubahan_log(EURUSD, 1)
+eur_mom5  <- perubahan_log(EURUSD, 5)
+jpy_ret   <- perubahan_log(USDJPY, 1)
+jpy_mom20 <- perubahan_log(USDJPY, 20)
+
+# Imbal hasil riil: ambil rilis terakhir sebelum hari t
+pos_y <- findInterval(emas$Tanggal - 1, yield$Tanggal)
+pos_y[pos_y == 0] <- NA
+y10   <- yield[["10 YR"]]
+m_y   <- length(y10)
+ry10     <- y10[pos_y]
+ry10_d1  <- (y10 - c(NA, y10[1:(m_y - 1)]))[pos_y]
+ry10_d5  <- (y10 - c(rep(NA, 5), y10[1:(m_y - 5)]))[pos_y]
+ry_slope <- (yield[["30 YR"]] - yield[["5 YR"]])[pos_y]
+```
+
+## 3c. Menggabungkan X dan Y
+
+Baris t berisi X hari t dan Y hari t+1. Baris pemanasan (X belum lengkap) dibuang.
+
+```{r langkah-3c}
+nama_x <- c("logret", "mom2", "mom5", "mom10", "mom20", "macd", "vol20", "volratio", "atr14rel",
+            "losh", "relvol", "dlogvol", "eur_ret", "eur_mom5", "jpy_ret", "jpy_mom20",
+            "ry10", "ry10_d1", "ry10_d5", "ry_slope")
+x_teknikal <- nama_x[1:12]
+
+semua_x <- data.frame(logret, mom2, mom5, mom10, mom20, macd, vol20, volratio, atr14rel,
+                      losh, relvol, dlogvol, eur_ret, eur_mom5, jpy_ret, jpy_mom20,
+                      ry10, ry10_d1, ry10_d5, ry_slope)
+semua_x <- as.data.frame(lapply(semua_x, as.numeric))
+semua_x[sapply(semua_x, is.infinite)] <- NA
+
+data_model <- data.frame(
+  tanggal_x    = emas$Tanggal[1:(n - 1)],                        # tanggal hari t
+  tanggal      = emas$Tanggal[2:n],                              # tanggal hari t+1
+  Y            = as.integer(emas$Close[2:n] > emas$Open[2:n]),
+  persistensi  = as.integer(emas$Close[1:(n - 1)] > emas$Open[1:(n - 1)]),  # arah hari t
+  open_besok   = emas$Open[2:n],
+  close_besok  = emas$Close[2:n],
+  spread_besok = emas$Spread_median_poin[2:n],
+  semua_x[1:(n - 1), ])
+data_model <- data_model[complete.cases(data_model), ]
+rownames(data_model) <- NULL
+
+X <- data_model[, nama_x]
+Y <- data_model$Y
+
+cat("Jumlah baris siap model:", nrow(data_model), "\n")
+cat("Baris pertama: X tanggal", format(data_model$tanggal_x[1]), "-> Y tanggal", format(data_model$tanggal[1]), "\n")
+cat("Baris pemanasan yang dibuang:", (n - 1) - nrow(data_model), "\n")
+
+# Distribusi Y (0 = bearish, 1 = bullish)
+distribusi_y <- data.frame(Y = c("0 (bearish)", "1 (bullish)"), Jumlah = as.vector(table(Y)),
+                           Persen = round(100 * as.vector(prop.table(table(Y))), 2))
+print(distribusi_y)
+simpan_tabel(distribusi_y, "3_distribusi_Y")
+
+# Contoh hasil pembentukan variabel: tiga baris pertama (X hari t, Y hari t+1)
+contoh_xy <- data.frame(Variabel = c("Tanggal X (hari t)", "Tanggal Y (hari t+1)", nama_x, "Y"),
+                        rbind(format(data_model$tanggal_x[1:3]), format(data_model$tanggal[1:3]),
+                              t(signif(as.matrix(X[1:3, ]), 4)), Y[1:3]))
+names(contoh_xy) <- c("Variabel", "Baris 1", "Baris 2", "Baris 3")
+print(contoh_xy, row.names = FALSE)
+simpan_tabel(contoh_xy, "3_contoh_baris_XY")
+
+statdes_x <- data.frame(Variabel = nama_x,
+                        Kelompok = ifelse(nama_x %in% x_teknikal, "Teknikal", "Eksogen"),
+                        Rata_rata = sapply(X, mean), Simpangan_baku = sapply(X, sd),
+                        Minimum = sapply(X, min), Median = sapply(X, median), Maksimum = sapply(X, max))
+kable(statdes_x, digits = 5, row.names = FALSE, caption = "Statistik deskriptif 20 variabel X")
+simpan_tabel(statdes_x, "3_statistik_variabel_X")
+```
+
+---
+
+# Langkah 4. Pembagian data, standardisasi, lipatan, dan VIF (subbab 4.3)
+
+Setiap skenario dibagi 90:10 secara kronologis (90% awal = latih, 10% akhir = uji).
+
+```{r langkah-4}
+mulai <- c(A = "2022-01-01", B = "2024-01-01", C = "2025-01-01")
+skenario <- names(mulai)
+
+baris_latih <- list()
+baris_uji   <- list()
+info_skenario <- data.frame()
+
+for (s in skenario) {
+  hari_s      <- emas$Tanggal[emas$Tanggal >= as.Date(mulai[s])]   # semua hari skenario s
+  akhir_latih <- hari_s[floor(0.9 * length(hari_s))]              # hari terakhir data latih
+
+  baris_latih[[s]] <- which(data_model$tanggal >= as.Date(mulai[s]) & data_model$tanggal <= akhir_latih)
+  baris_uji[[s]]   <- which(data_model$tanggal > akhir_latih)
+
+  info_skenario <- rbind(info_skenario, data.frame(
+    Skenario = s, Hari_latih = sum(hari_s <= akhir_latih), Hari_uji = sum(hari_s > akhir_latih),
+    Awal_latih = min(hari_s), Akhir_latih = akhir_latih, Awal_uji = min(hari_s[hari_s > akhir_latih]),
+    Baris_latih_model = length(baris_latih[[s]]), Baris_uji_model = length(baris_uji[[s]]),
+    Persen_bullish_latih = 100 * mean(Y[baris_latih[[s]]]),
+    Persen_bullish_uji   = 100 * mean(Y[baris_uji[[s]]]),
+    SD_logret_latih = sd(X$logret[baris_latih[[s]]]),
+    SD_logret_uji   = sd(X$logret[baris_uji[[s]]])))
+}
+kable(info_skenario, digits = 4, caption = "Pembagian data per skenario")
+simpan_tabel(info_skenario, "4_pembagian_data")
+
+# Periode uji bersama (= periode uji C), dipakai untuk membandingkan skenario
+uji_bersama <- baris_uji$C
+```
+
+**Data latih dan data uji untuk model.** X distandardisasi memakai rata-rata dan SD data latih
+skenario masing-masing (persamaan 25). Y dijadikan faktor (0 = bearish, 1 = bullish).
+
+```{r langkah-4-data-model}
+data_latih <- list(); data_uji <- list()     # data frame: Y (faktor) + 20 X terstandardisasi
+y_latih    <- list(); y_uji    <- list()     # Y dalam angka 0/1 (untuk menghitung metrik)
+for (s in skenario) {
+  X_latih <- X[baris_latih[[s]], ]
+  X_uji   <- X[baris_uji[[s]], ]
+  rata <- colMeans(X_latih)
+  sb   <- apply(X_latih, 2, sd)
+  data_latih[[s]] <- data.frame(Y = factor(Y[baris_latih[[s]]], levels = c(0, 1)), scale(X_latih, rata, sb))
+  data_uji[[s]]   <- data.frame(Y = factor(Y[baris_uji[[s]]],   levels = c(0, 1)), scale(X_uji,   rata, sb))
+  y_latih[[s]] <- Y[baris_latih[[s]]]
+  y_uji[[s]]   <- Y[baris_uji[[s]]]
+}
+head(data_latih$A[, 1:6])
+```
+
+**Lipatan validasi silang dan blok adaptive** (persamaan 38 dan 43).
+
+* Validasi silang berjendela memanjang: data validasi selalu **sesudah** data latihnya.
+  3 lipatan untuk penyetelan hiperparameter, 5 lipatan untuk prediksi out-of-fold (stacking).
+* Pendekatan adaptive membagi data uji menjadi blok 20 hari.
+
+```{r langkah-4-lipatan}
+buat_lipatan <- function(n_baris, k) {
+  ukuran <- floor(n_baris / (k + 1))
+  lipatan <- list()
+  for (i in 1:k) {
+    akhir <- n_baris - (k - i + 1) * ukuran
+    lipatan[[i]] <- list(latih = 1:akhir, validasi = (akhir + 1):(akhir + ukuran))
+  }
+  lipatan
+}
+
+lipatan3 <- list(); lipatan5 <- list(); blok <- list()
+for (s in skenario) {
+  lipatan3[[s]] <- buat_lipatan(nrow(data_latih[[s]]), 3)
+  lipatan5[[s]] <- buat_lipatan(nrow(data_latih[[s]]), 5)
+  n_uji <- nrow(data_uji[[s]])
+  blok[[s]] <- split(1:n_uji, ceiling((1:n_uji) / 20))    # blok 1 = hari uji 1-20, dst.
+}
+
+info_lipatan <- data.frame()
+for (s in skenario) {
+  info_lipatan <- rbind(info_lipatan, data.frame(
+    Skenario = s,
+    Ukuran_latih_3_lipatan = paste(sapply(lipatan3[[s]], function(f) length(f$latih)), collapse = "; "),
+    Ukuran_validasi_3 = length(lipatan3[[s]][[1]]$validasi),
+    Ukuran_latih_5_lipatan = paste(sapply(lipatan5[[s]], function(f) length(f$latih)), collapse = "; "),
+    Ukuran_validasi_5 = length(lipatan5[[s]][[1]]$validasi),
+    Jumlah_blok_adaptive = length(blok[[s]]),
+    Ukuran_blok = paste(sapply(blok[[s]], length), collapse = "; ")))
+}
+kable(info_lipatan, caption = "Lipatan validasi silang dan blok adaptive")
+simpan_tabel(info_lipatan, "4_lipatan_blok")
+```
+
+VIF (persamaan 26) dihitung pada data latih skenario A. VIF > 10 = multikolinearitas berat.
+
+```{r langkah-4-vif}
+X_A <- as.data.frame(scale(X[baris_latih$A, ]))
+vif <- data.frame(Variabel = nama_x, VIF = NA)
+for (i in 1:20) {
+  R2_i <- summary(lm(X_A[, i] ~ ., data = X_A[, -i]))$r.squared
+  vif$VIF[i] <- 1 / (1 - R2_i)
+}
+vif <- vif[order(-vif$VIF), ]
+kable(vif, digits = 2, row.names = FALSE, caption = "VIF (data latih skenario A)")
+simpan_tabel(vif, "4_vif")
+
+korelasi <- round(cor(X[baris_latih$A, ]), 3)
+simpan_tabel(data.frame(Variabel = rownames(korelasi), korelasi), "4_korelasi_X")
+```
+
+---
+
+# Langkah 5. Perubahan distribusi variabel X (subbab 4.4)
+
+## 5a. PSI (persamaan 22)
+
+PSI < 0,1 stabil; 0,1–0,25 bergeser sedang; > 0,25 bergeser besar.
+
+```{r langkah-5a}
+hitung_psi <- function(acuan, banding) {
+  batas <- unique(quantile(acuan, seq(0, 1, 0.1)))
+  batas[1] <- -Inf
+  batas[length(batas)] <- Inf
+  a <- pmax(table(cut(acuan,   batas)) / length(acuan),   1e-4)
+  b <- pmax(table(cut(banding, batas)) / length(banding), 1e-4)
+  sum((b - a) * log(b / a))
+}
+
+psi <- data.frame(Variabel = nama_x, Kelompok = ifelse(nama_x %in% x_teknikal, "Teknikal", "Eksogen"))
+for (s in skenario) {
+  psi[[paste0("PSI_", s)]] <- NA
+  for (v in nama_x) {
+    psi[psi$Variabel == v, paste0("PSI_", s)] <- hitung_psi(X[baris_latih[[s]], v], X[baris_uji[[s]], v])
+  }
+}
+kable(psi, digits = 3, caption = "PSI data latih vs data uji")
+simpan_tabel(psi, "5_psi")
+
+data_psi <- data.frame()
+for (s in skenario) data_psi <- rbind(data_psi, data.frame(Variabel = psi$Variabel, Skenario = s, PSI = psi[[paste0("PSI_", s)]]))
+data_psi$Variabel <- factor(data_psi$Variabel, levels = rev(nama_x))
+g_psi <- ggplot(data_psi, aes(Variabel, PSI, fill = Skenario)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "black", linewidth = 0.2) +
+  geom_hline(yintercept = c(0.1, 0.25), linetype = c("dotted", "dashed")) +
+  scale_fill_manual(values = c(A = "#0B3C8C", B = "#E69F00", C = "#BFBFBF")) +
+  scale_y_sqrt(breaks = c(0.1, 0.25, 1, 2, 4, 8)) +
+  coord_flip() + labs(x = NULL, y = "PSI (skala akar)") + tema
+g_psi
+simpan_gambar(g_psi, "IV_2_psi", tinggi = 6)
+```
+
+## 5b. Uji Kolmogorov-Smirnov (persamaan 23)
+
+* H0: distribusi variabel X pada data latih = pada data uji. H1: berbeda.
+* Nilai-p dikoreksi Holm atas 20 variabel di setiap skenario.
+
+```{r langkah-5b}
+uji_ks <- data.frame()
+for (s in skenario) {
+  for (v in nama_x) {
+    u <- ks.test(X[baris_latih[[s]], v], X[baris_uji[[s]], v])
+    uji_ks <- rbind(uji_ks, data.frame(Skenario = s, Variabel = v, D = u$statistic, p = u$p.value))
+  }
+}
+uji_ks$p_Holm <- ave(uji_ks$p, uji_ks$Skenario, FUN = function(p) p.adjust(p, "holm"))
+uji_ks$Keputusan <- keputusan(uji_ks$p_Holm)
+rownames(uji_ks) <- NULL
+kable(uji_ks, digits = 4, caption = "Uji Kolmogorov-Smirnov data latih vs data uji")
+simpan_tabel(uji_ks, "5_uji_ks")
+print(table(uji_ks$Skenario, uji_ks$Keputusan))
+```
+
+## 5c. Kelompok volatilitas
+
+Hari uji dibagi menjadi rendah, sedang, tinggi menurut vol20:
+
+* ambang dari **data latih** → melihat pergeseran kondisi pasar;
+* ambang dari **periode uji** (tertil) → dipakai untuk membandingkan kinerja antarkelompok.
+
+```{r langkah-5c}
+kelompok_latih <- list()
+kelompok_uji   <- list()
+info_kelompok  <- data.frame()
+
+for (s in skenario) {
+  vol_latih <- X$vol20[baris_latih[[s]]]
+  vol_uji   <- X$vol20[baris_uji[[s]]]
+  ambang_latih <- quantile(vol_latih, c(1/3, 2/3))
+  ambang_uji   <- quantile(vol_uji,   c(1/3, 2/3))
+  kelompok_latih[[s]] <- cut(vol_uji, c(-Inf, ambang_latih, Inf), labels = c("Rendah", "Sedang", "Tinggi"))
+  kelompok_uji[[s]]   <- cut(vol_uji, c(-Inf, ambang_uji,   Inf), labels = c("Rendah", "Sedang", "Tinggi"))
+
+  info_kelompok <- rbind(info_kelompok,
+    data.frame(Skenario = s, Ambang = "Data latih", Batas_bawah = ambang_latih[1], Batas_atas = ambang_latih[2],
+               t(as.vector(table(kelompok_latih[[s]])))),
+    data.frame(Skenario = s, Ambang = "Periode uji", Batas_bawah = ambang_uji[1], Batas_atas = ambang_uji[2],
+               t(as.vector(table(kelompok_uji[[s]])))))
+}
+names(info_kelompok)[5:7] <- c("Rendah", "Sedang", "Tinggi")
+rownames(info_kelompok) <- NULL
+kable(info_kelompok, digits = 5, caption = "Ambang vol20 dan jumlah hari uji per kelompok volatilitas")
+simpan_tabel(info_kelompok, "5_kelompok_volatilitas")
+```
+
+---
+
+# Langkah 6. Model individual satu per satu (subbab 4.5)
+
+Setiap model dikerjakan sendiri-sendiri pada skenario A, B, dan C:
+
+* **static**: dilatih sekali pada data latih, lalu memprediksi seluruh data uji;
+* **adaptive**: dilatih ulang setiap 20 hari uji dengan data latih + data uji yang labelnya sudah teramati;
+* **out-of-fold**: prediksi pada data latih (5 lipatan), dipakai nanti untuk stacking;
+* **tanpa tick volume**: tanpa relvol dan dlogvol, dipakai nanti untuk uji kepekaan.
+
+Hasil setiap model langsung ditampilkan: matriks konfusi dan ukuran kinerja.
+
+## 6.1 Regresi logistik (LR)
+
+Regresi logistik biasa dengan `glm()`. Tidak ada hiperparameter.
+
+```{r model-LR}
+lr_static <- list(); lr_adaptive <- list(); lr_oof <- list(); lr_tanpa_tv <- list()
+model_lr_static <- list()
+
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  uji   <- data_uji[[s]]
+
+  # static
+  model_lr_static[[s]] <- glm(Y ~ ., data = latih, family = binomial)
+  lr_static[[s]] <- predict(model_lr_static[[s]], uji, type = "response")
+
+  # adaptive (blok pertama sama dengan static)
+  lr_adaptive[[s]] <- lr_static[[s]]
+  for (posisi in blok[[s]][-1]) {
+    data_baru <- rbind(latih, uji[1:(posisi[1] - 1), ])
+    model_a <- glm(Y ~ ., data = data_baru, family = binomial)
+    lr_adaptive[[s]][posisi] <- predict(model_a, uji[posisi, ], type = "response")
+  }
+
+  # out-of-fold
+  lr_oof[[s]] <- rep(NA, nrow(latih))
+  for (f in lipatan5[[s]]) {
+    model_f <- glm(Y ~ ., data = latih[f$latih, ], family = binomial)
+    lr_oof[[s]][f$validasi] <- predict(model_f, latih[f$validasi, ], type = "response")
+  }
+
+  # tanpa tick volume
+  model_tv <- glm(Y ~ . - relvol - dlogvol, data = latih, family = binomial)
+  lr_tanpa_tv[[s]] <- predict(model_tv, uji, type = "response")
+}
+summary(model_lr_static$A)
+```
+
+Hasil LR:
+
+```{r hasil-LR}
+kinerja_LR <- data.frame()
+for (s in skenario) {
+  cat("\n=== LR, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], lr_static[[s]]))
+  cat("\n=== LR, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], lr_adaptive[[s]]))
+  kinerja_LR <- rbind(kinerja_LR,
+    data.frame(Model = "LR", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], lr_static[[s]])),
+    data.frame(Model = "LR", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], lr_adaptive[[s]])))
+}
+kable(kinerja_LR[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja LR pada data uji")
+```
+
+## 6.2 Random forest (RF)
+
+`ranger()` dengan `probability = TRUE`. Hiperparameter: jumlah pohon, kedalaman maksimum, ukuran simpul minimum.
+
+**Penyetelan hiperparameter:** 6 kombinasi acak dari 18 kombinasi, dinilai dengan log loss validasi silang 3 lipatan.
+
+```{r setel-RF}
+set.seed(42)
+grid_rf <- expand.grid(num.trees = c(200, 300), max.depth = c(4, 6, 8), min.node.size = c(20, 50, 100))
+grid_rf <- grid_rf[sample(nrow(grid_rf), 6), ]
+
+setel_rf <- data.frame()
+hp_rf <- list()
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  for (i in 1:nrow(grid_rf)) {
+    nilai <- c()
+    for (f in lipatan3[[s]]) {
+      model <- ranger(Y ~ ., data = latih[f$latih, ], probability = TRUE, seed = 42,
+                      num.trees = grid_rf$num.trees[i], max.depth = grid_rf$max.depth[i],
+                      min.node.size = grid_rf$min.node.size[i])
+      p <- predict(model, latih[f$validasi, ])$predictions[, "1"]
+      nilai <- c(nilai, log_loss(y_latih[[s]][f$validasi], p))
+    }
+    setel_rf <- rbind(setel_rf, data.frame(Skenario = s, grid_rf[i, ], log_loss = mean(nilai)))
+  }
+  hasil_s <- setel_rf[setel_rf$Skenario == s, ]
+  hp_rf[[s]] <- hasil_s[which.min(hasil_s$log_loss), ]          # kombinasi terbaik
+}
+rownames(setel_rf) <- NULL
+kable(setel_rf, digits = 5, caption = "Penyetelan RF")
+simpan_tabel(setel_rf, "6_2_RF_penyetelan")
+```
+
+**Pelatihan dan prediksi** dengan hiperparameter terpilih (importance Gini dihitung pada model static):
+
+```{r model-RF}
+rf_static <- list(); rf_adaptive <- list(); rf_oof <- list(); rf_tanpa_tv <- list()
+model_rf_static <- list()
+
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  uji   <- data_uji[[s]]
+  hp    <- hp_rf[[s]]
+
+  # static
+  model_rf_static[[s]] <- ranger(Y ~ ., data = latih, probability = TRUE, seed = 42, importance = "impurity",
+                                 num.trees = hp$num.trees, max.depth = hp$max.depth, min.node.size = hp$min.node.size)
+  rf_static[[s]] <- predict(model_rf_static[[s]], uji)$predictions[, "1"]
+
+  # adaptive
+  rf_adaptive[[s]] <- rf_static[[s]]
+  for (posisi in blok[[s]][-1]) {
+    data_baru <- rbind(latih, uji[1:(posisi[1] - 1), ])
+    model_a <- ranger(Y ~ ., data = data_baru, probability = TRUE, seed = 42,
+                      num.trees = hp$num.trees, max.depth = hp$max.depth, min.node.size = hp$min.node.size)
+    rf_adaptive[[s]][posisi] <- predict(model_a, uji[posisi, ])$predictions[, "1"]
+  }
+
+  # out-of-fold
+  rf_oof[[s]] <- rep(NA, nrow(latih))
+  for (f in lipatan5[[s]]) {
+    model_f <- ranger(Y ~ ., data = latih[f$latih, ], probability = TRUE, seed = 42,
+                      num.trees = hp$num.trees, max.depth = hp$max.depth, min.node.size = hp$min.node.size)
+    rf_oof[[s]][f$validasi] <- predict(model_f, latih[f$validasi, ])$predictions[, "1"]
+  }
+
+  # tanpa tick volume
+  model_tv <- ranger(Y ~ . - relvol - dlogvol, data = latih, probability = TRUE, seed = 42,
+                     num.trees = hp$num.trees, max.depth = hp$max.depth, min.node.size = hp$min.node.size)
+  rf_tanpa_tv[[s]] <- predict(model_tv, uji)$predictions[, "1"]
+}
+model_rf_static$A
+```
+
+Hasil RF:
+
+```{r hasil-RF}
+kinerja_RF <- data.frame()
+for (s in skenario) {
+  cat("\n=== RF, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], rf_static[[s]]))
+  cat("\n=== RF, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], rf_adaptive[[s]]))
+  kinerja_RF <- rbind(kinerja_RF,
+    data.frame(Model = "RF", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], rf_static[[s]])),
+    data.frame(Model = "RF", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], rf_adaptive[[s]])))
+}
+kable(kinerja_RF[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja RF pada data uji")
+```
+
+## 6.3 Support vector machine kernel RBF (SVM)
+
+`svm()` dengan `kernel = "radial"` dan `probability = TRUE` (peluang dari penskalaan Platt).
+Hiperparameter: cost dan gamma (1/20 = 1/p adalah nilai bawaan e1071).
+
+**Penyetelan hiperparameter:** keempat kombinasi, dinilai dengan log loss validasi silang 3 lipatan.
+
+```{r setel-SVM}
+grid_svm <- expand.grid(cost = c(0.1, 1), gamma = c(1 / 20, 0.01))
+
+setel_svm <- data.frame()
+hp_svm <- list()
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  for (i in 1:nrow(grid_svm)) {
+    nilai <- c()
+    for (f in lipatan3[[s]]) {
+      set.seed(42)
+      model <- svm(Y ~ ., data = latih[f$latih, ], kernel = "radial", probability = TRUE,
+                   cost = grid_svm$cost[i], gamma = grid_svm$gamma[i])
+      p <- attr(predict(model, latih[f$validasi, ], probability = TRUE), "probabilities")[, "1"]
+      nilai <- c(nilai, log_loss(y_latih[[s]][f$validasi], p))
+    }
+    setel_svm <- rbind(setel_svm, data.frame(Skenario = s, grid_svm[i, ], log_loss = mean(nilai)))
+  }
+  hasil_s <- setel_svm[setel_svm$Skenario == s, ]
+  hp_svm[[s]] <- hasil_s[which.min(hasil_s$log_loss), ]
+}
+rownames(setel_svm) <- NULL
+kable(setel_svm, digits = 5, caption = "Penyetelan SVM")
+simpan_tabel(setel_svm, "6_3_SVM_penyetelan")
+```
+
+**Pelatihan dan prediksi** dengan hiperparameter terpilih:
+
+```{r model-SVM}
+svm_static <- list(); svm_adaptive <- list(); svm_oof <- list(); svm_tanpa_tv <- list()
+model_svm_static <- list()
+
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  uji   <- data_uji[[s]]
+  hp    <- hp_svm[[s]]
+
+  # static
+  set.seed(42)
+  model_svm_static[[s]] <- svm(Y ~ ., data = latih, kernel = "radial", probability = TRUE, cost = hp$cost, gamma = hp$gamma)
+  svm_static[[s]] <- attr(predict(model_svm_static[[s]], uji, probability = TRUE), "probabilities")[, "1"]
+
+  # adaptive
+  svm_adaptive[[s]] <- svm_static[[s]]
+  for (posisi in blok[[s]][-1]) {
+    data_baru <- rbind(latih, uji[1:(posisi[1] - 1), ])
+    set.seed(42)
+    model_a <- svm(Y ~ ., data = data_baru, kernel = "radial", probability = TRUE, cost = hp$cost, gamma = hp$gamma)
+    svm_adaptive[[s]][posisi] <- attr(predict(model_a, uji[posisi, ], probability = TRUE), "probabilities")[, "1"]
+  }
+
+  # out-of-fold
+  svm_oof[[s]] <- rep(NA, nrow(latih))
+  for (f in lipatan5[[s]]) {
+    set.seed(42)
+    model_f <- svm(Y ~ ., data = latih[f$latih, ], kernel = "radial", probability = TRUE, cost = hp$cost, gamma = hp$gamma)
+    svm_oof[[s]][f$validasi] <- attr(predict(model_f, latih[f$validasi, ], probability = TRUE), "probabilities")[, "1"]
+  }
+
+  # tanpa tick volume
+  set.seed(42)
+  model_tv <- svm(Y ~ . - relvol - dlogvol, data = latih, kernel = "radial", probability = TRUE,
+                  cost = hp$cost, gamma = hp$gamma)
+  svm_tanpa_tv[[s]] <- attr(predict(model_tv, uji, probability = TRUE), "probabilities")[, "1"]
+}
+model_svm_static$A
+```
+
+Hasil SVM:
+
+```{r hasil-SVM}
+kinerja_SVM <- data.frame()
+for (s in skenario) {
+  cat("\n=== SVM, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], svm_static[[s]]))
+  cat("\n=== SVM, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], svm_adaptive[[s]]))
+  kinerja_SVM <- rbind(kinerja_SVM,
+    data.frame(Model = "SVM", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], svm_static[[s]])),
+    data.frame(Model = "SVM", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], svm_adaptive[[s]])))
+}
+kable(kinerja_SVM[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja SVM pada data uji")
+```
+
+## 6.4 XGBoost (XGB)
+
+`xgb.train()` dengan `objective = "binary:logistic"`. XGBoost membutuhkan X berupa matriks, jadi dibuat
+dua fungsi kecil: `latih_xgb()` dan `peluang_xgb()`.
+Hiperparameter: nrounds (jumlah pohon), max_depth, eta (learning rate), subsample.
+
+**Penyetelan hiperparameter:** 6 kombinasi acak, dinilai dengan log loss validasi silang 3 lipatan.
+
+```{r setel-XGB}
+latih_xgb <- function(data, hp) {
+  xgb.train(params = list(objective = "binary:logistic", max_depth = hp$max_depth,
+                          eta = hp$eta, subsample = hp$subsample, seed = 42, nthread = 2),
+            data = xgb.DMatrix(as.matrix(data[, -1]), label = as.numeric(data$Y == "1")),
+            nrounds = hp$nrounds, verbose = 0)
+}
+peluang_xgb <- function(model, data) predict(model, xgb.DMatrix(as.matrix(data[, -1])))
+
+set.seed(42)
+grid_xgb <- expand.grid(nrounds = c(200, 400), max_depth = c(2, 3, 4), eta = c(0.01, 0.05, 0.1), subsample = c(0.7, 1))
+grid_xgb <- grid_xgb[sample(nrow(grid_xgb), 6), ]
+
+setel_xgb <- data.frame()
+hp_xgb <- list()
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  for (i in 1:nrow(grid_xgb)) {
+    nilai <- c()
+    for (f in lipatan3[[s]]) {
+      model <- latih_xgb(latih[f$latih, ], grid_xgb[i, ])
+      p <- peluang_xgb(model, latih[f$validasi, ])
+      nilai <- c(nilai, log_loss(y_latih[[s]][f$validasi], p))
+    }
+    setel_xgb <- rbind(setel_xgb, data.frame(Skenario = s, grid_xgb[i, ], log_loss = mean(nilai)))
+  }
+  hasil_s <- setel_xgb[setel_xgb$Skenario == s, ]
+  hp_xgb[[s]] <- hasil_s[which.min(hasil_s$log_loss), ]
+}
+rownames(setel_xgb) <- NULL
+kable(setel_xgb, digits = 5, caption = "Penyetelan XGBoost")
+simpan_tabel(setel_xgb, "6_4_XGB_penyetelan")
+```
+
+**Pelatihan dan prediksi** dengan hiperparameter terpilih:
+
+```{r model-XGB}
+xgb_static <- list(); xgb_adaptive <- list(); xgb_oof <- list(); xgb_tanpa_tv <- list()
+model_xgb_static <- list()      # disimpan untuk importance gain dan SHAP (Langkah 12)
+
+for (s in skenario) {
+  latih <- data_latih[[s]]
+  uji   <- data_uji[[s]]
+  hp    <- hp_xgb[[s]]
+
+  # static
+  model_xgb_static[[s]] <- latih_xgb(latih, hp)
+  xgb_static[[s]] <- peluang_xgb(model_xgb_static[[s]], uji)
+
+  # adaptive
+  xgb_adaptive[[s]] <- xgb_static[[s]]
+  for (posisi in blok[[s]][-1]) {
+    data_baru <- rbind(latih, uji[1:(posisi[1] - 1), ])
+    model_a <- latih_xgb(data_baru, hp)
+    xgb_adaptive[[s]][posisi] <- peluang_xgb(model_a, uji[posisi, ])
+  }
+
+  # out-of-fold
+  xgb_oof[[s]] <- rep(NA, nrow(latih))
+  for (f in lipatan5[[s]]) {
+    model_f <- latih_xgb(latih[f$latih, ], hp)
+    xgb_oof[[s]][f$validasi] <- peluang_xgb(model_f, latih[f$validasi, ])
+  }
+
+  # tanpa tick volume
+  kolom <- setdiff(names(latih), c("relvol", "dlogvol"))
+  model_tv <- latih_xgb(latih[, kolom], hp)
+  xgb_tanpa_tv[[s]] <- peluang_xgb(model_tv, uji[, kolom])
+}
+model_xgb_static$A
+```
+
+Hasil XGBoost:
+
+```{r hasil-XGB}
+kinerja_XGB <- data.frame()
+for (s in skenario) {
+  cat("\n=== XGB, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], xgb_static[[s]]))
+  cat("\n=== XGB, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], xgb_adaptive[[s]]))
+  kinerja_XGB <- rbind(kinerja_XGB,
+    data.frame(Model = "XGB", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], xgb_static[[s]])),
+    data.frame(Model = "XGB", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], xgb_adaptive[[s]])))
+}
+kable(kinerja_XGB[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja XGBoost pada data uji")
+```
+
+---
+
+# Langkah 7. Ensemble satu per satu (subbab 4.6)
+
+Ketiga ensemble dibentuk dari peluang keempat model di Langkah 6.
+
+## 7.1 Hard voting (HV)
+
+Setiap model memberi satu suara (bullish jika peluang > 0,5). Ensemble memilih bullish jika
+suara bullish lebih dari 2 dari 4; seri 2–2 = bearish (persamaan 40). HV tidak menghasilkan
+peluang, sehingga ROC-AUC tidak dihitung.
+
+```{r ens-HV}
+hv_static <- list(); hv_adaptive <- list()
+for (s in skenario) {
+  suara_static   <- (lr_static[[s]] > 0.5) + (rf_static[[s]] > 0.5) + (svm_static[[s]] > 0.5) + (xgb_static[[s]] > 0.5)
+  suara_adaptive <- (lr_adaptive[[s]] > 0.5) + (rf_adaptive[[s]] > 0.5) + (svm_adaptive[[s]] > 0.5) + (xgb_adaptive[[s]] > 0.5)
+  hv_static[[s]]   <- suara_static / 4          # proporsi suara bullish; bullish jika > 0,5
+  hv_adaptive[[s]] <- suara_adaptive / 4
+}
+
+kinerja_HV <- data.frame()
+for (s in skenario) {
+  cat("\n=== HV, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], hv_static[[s]]))
+  cat("\n=== HV, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], hv_adaptive[[s]]))
+  kinerja_HV <- rbind(kinerja_HV,
+    data.frame(Model = "HV", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], hv_static[[s]], FALSE)),
+    data.frame(Model = "HV", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], hv_adaptive[[s]], FALSE)))
+}
+kable(kinerja_HV[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja hard voting pada data uji")
+```
+
+## 7.2 Soft voting (SV)
+
+Peluang ensemble = rata-rata peluang keempat model dengan bobot sama (persamaan 41).
+
+```{r ens-SV}
+sv_static <- list(); sv_adaptive <- list()
+for (s in skenario) {
+  sv_static[[s]]   <- (lr_static[[s]] + rf_static[[s]] + svm_static[[s]] + xgb_static[[s]]) / 4
+  sv_adaptive[[s]] <- (lr_adaptive[[s]] + rf_adaptive[[s]] + svm_adaptive[[s]] + xgb_adaptive[[s]]) / 4
+}
+
+kinerja_SV <- data.frame()
+for (s in skenario) {
+  cat("\n=== SV, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], sv_static[[s]]))
+  cat("\n=== SV, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], sv_adaptive[[s]]))
+  kinerja_SV <- rbind(kinerja_SV,
+    data.frame(Model = "SV", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], sv_static[[s]])),
+    data.frame(Model = "SV", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], sv_adaptive[[s]])))
+}
+kable(kinerja_SV[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja soft voting pada data uji")
+```
+
+## 7.3 Stacking (STK)
+
+Meta-learner = regresi logistik dengan peluang keempat model sebagai prediktor (persamaan 42).
+
+* **Static**: meta-learner dilatih dari prediksi out-of-fold pada data latih.
+* **Adaptive**: setiap blok, meta-learner dilatih ulang dengan tambahan prediksi adaptive yang labelnya sudah teramati.
+
+```{r ens-STK}
+stk_static <- list(); stk_adaptive <- list(); koef_meta <- data.frame(); meta_static <- list()
+for (s in skenario) {
+  # data untuk meta-learner: Y data latih + prediksi out-of-fold keempat model
+  data_meta <- data.frame(Y = y_latih[[s]], LR = lr_oof[[s]], RF = rf_oof[[s]], SVM = svm_oof[[s]], XGB = xgb_oof[[s]])
+  data_meta <- na.omit(data_meta)                  # baris awal tidak punya prediksi out-of-fold
+
+  # static
+  meta_static[[s]] <- glm(Y ~ ., data = data_meta, family = binomial)
+  pred_static <- data.frame(LR = lr_static[[s]], RF = rf_static[[s]], SVM = svm_static[[s]], XGB = xgb_static[[s]])
+  stk_static[[s]] <- predict(meta_static[[s]], pred_static, type = "response")
+  koef_meta <- rbind(koef_meta, data.frame(Skenario = s, Baris_OOF = nrow(data_meta), t(coef(meta_static[[s]]))))
+
+  # adaptive
+  pred_adaptive <- data.frame(LR = lr_adaptive[[s]], RF = rf_adaptive[[s]], SVM = svm_adaptive[[s]], XGB = xgb_adaptive[[s]])
+  stk_adaptive[[s]] <- rep(NA, nrow(pred_adaptive))
+  for (posisi in blok[[s]]) {
+    sudah <- seq_len(posisi[1] - 1)                # hari uji yang labelnya sudah teramati
+    data_meta_a <- rbind(data_meta, data.frame(Y = y_uji[[s]][sudah], pred_adaptive[sudah, ]))
+    meta_a <- glm(Y ~ ., data = data_meta_a, family = binomial)
+    stk_adaptive[[s]][posisi] <- predict(meta_a, pred_adaptive[posisi, ], type = "response")
+  }
+}
+summary(meta_static$A)
+kable(koef_meta, digits = 4, row.names = FALSE, caption = "Koefisien meta-learner stacking (static)")
+simpan_tabel(koef_meta, "7_3_STK_koefisien_meta")
+
+kinerja_STK <- data.frame()
+for (s in skenario) {
+  cat("\n=== STK, skenario", s, ", static ===\n");   print(matriks_konfusi(y_uji[[s]], stk_static[[s]]))
+  cat("\n=== STK, skenario", s, ", adaptive ===\n"); print(matriks_konfusi(y_uji[[s]], stk_adaptive[[s]]))
+  kinerja_STK <- rbind(kinerja_STK,
+    data.frame(Model = "STK", Skenario = s, Pendekatan = "Static",   hitung_metrik(y_uji[[s]], stk_static[[s]])),
+    data.frame(Model = "STK", Skenario = s, Pendekatan = "Adaptive", hitung_metrik(y_uji[[s]], stk_adaptive[[s]])))
+}
+kable(kinerja_STK[, kolom_tampil], digits = 4, row.names = FALSE, caption = "Kinerja stacking pada data uji")
+```
+
+---
+
+# Langkah 8. Perbandingan semua model, model pembanding, dan uji ensemble vs individual (subbab 4.6.4)
+
+Dua pembanding ditambahkan (subbab 2.5.3): **mayoritas** (selalu menebak kelas terbanyak data latih)
+dan **persistensi** (mengulang arah hari t).
+
+## 8a. Hiperparameter terpilih
+
+```{r gabung-hp}
+tabel_hp <- data.frame()
+for (s in skenario) {
+  tabel_hp <- rbind(tabel_hp,
+    data.frame(Skenario = s, Model = "LR",  Hiperparameter = "-", Log_loss_CV = NA),
+    data.frame(Skenario = s, Model = "RF",  Hiperparameter = paste0("num.trees = ", hp_rf[[s]]$num.trees,
+               "; max.depth = ", hp_rf[[s]]$max.depth, "; min.node.size = ", hp_rf[[s]]$min.node.size),
+               Log_loss_CV = hp_rf[[s]]$log_loss),
+    data.frame(Skenario = s, Model = "SVM", Hiperparameter = paste0("cost = ", hp_svm[[s]]$cost,
+               "; gamma = ", hp_svm[[s]]$gamma), Log_loss_CV = hp_svm[[s]]$log_loss),
+    data.frame(Skenario = s, Model = "XGB", Hiperparameter = paste0("nrounds = ", hp_xgb[[s]]$nrounds,
+               "; max_depth = ", hp_xgb[[s]]$max_depth, "; eta = ", hp_xgb[[s]]$eta,
+               "; subsample = ", hp_xgb[[s]]$subsample), Log_loss_CV = hp_xgb[[s]]$log_loss))
+}
+kable(tabel_hp, digits = 5, row.names = FALSE, caption = "Hiperparameter terpilih")
+simpan_tabel(tabel_hp, "8_hiperparameter_terpilih")
+```
+
+## 8b. Tabel perbandingan kinerja
+
+```{r gabung-kinerja}
+kinerja <- rbind(kinerja_LR, kinerja_RF, kinerja_SVM, kinerja_XGB, kinerja_HV, kinerja_SV, kinerja_STK)
+for (s in skenario) {
+  kelas_mayoritas <- ifelse(mean(y_latih[[s]]) > 0.5, 1, 0)
+  kinerja <- rbind(kinerja,
+    data.frame(Model = "Mayoritas", Skenario = s, Pendekatan = "Pembanding",
+               hitung_metrik(y_uji[[s]], rep(kelas_mayoritas, length(y_uji[[s]])), FALSE)),
+    data.frame(Model = "Persistensi", Skenario = s, Pendekatan = "Pembanding",
+               hitung_metrik(y_uji[[s]], data_model$persistensi[baris_uji[[s]]], FALSE)))
+}
+kinerja <- kinerja[order(kinerja$Skenario, match(kinerja$Pendekatan, c("Static", "Adaptive", "Pembanding"))), ]
+rownames(kinerja) <- NULL
+kable(kinerja[, kolom_tampil], digits = 4, caption = "Perbandingan kinerja semua model pada data uji")
+simpan_tabel(kinerja, "8_kinerja_semua_model")
+```
+
+## 8c. Menyatukan peluang dan kelas prediksi
+
+```{r gabung-peluang}
+nama_model  <- c("LR", "RF", "SVM", "XGB")
+semua_model <- c(nama_model, "HV", "SV", "STK")
+peluang_static <- list(); peluang_adaptive <- list(); peluang_tanpa_tv <- list()
+for (s in skenario) {
+  peluang_static[[s]] <- cbind(LR = lr_static[[s]], RF = rf_static[[s]], SVM = svm_static[[s]], XGB = xgb_static[[s]],
+                               HV = hv_static[[s]], SV = sv_static[[s]], STK = stk_static[[s]])
+  peluang_adaptive[[s]] <- cbind(LR = lr_adaptive[[s]], RF = rf_adaptive[[s]], SVM = svm_adaptive[[s]], XGB = xgb_adaptive[[s]],
+                                 HV = hv_adaptive[[s]], SV = sv_adaptive[[s]], STK = stk_adaptive[[s]])
+  peluang_tanpa_tv[[s]] <- cbind(LR = lr_tanpa_tv[[s]], RF = rf_tanpa_tv[[s]], SVM = svm_tanpa_tv[[s]], XGB = xgb_tanpa_tv[[s]])
+}
+peluang <- list(Static = peluang_static, Adaptive = peluang_adaptive)
+kelas <- function(pd, s, m) as.integer(peluang[[pd]][[s]][, m] > 0.5)
+
+# Prediksi harian skenario A untuk lampiran
+prediksi_A <- data.frame(Tanggal_t1 = data_model$tanggal[baris_uji$A], Y_aktual = y_uji$A,
+                         round(peluang_static$A, 4))
+names(prediksi_A)[3:9] <- paste0(names(prediksi_A)[3:9], "_static")
+simpan_tabel(prediksi_A, "8_peluang_harian_skenario_A")
+head(prediksi_A)
+```
+
+## 8d. Grafik MCC semua model
+
+```{r gabung-grafik-mcc, fig.height = 5}
+data_mcc <- kinerja[kinerja$Pendekatan != "Pembanding", ]
+data_mcc$Model <- factor(data_mcc$Model, levels = rev(semua_model))
+data_mcc$Pendekatan <- factor(data_mcc$Pendekatan, levels = c("Static", "Adaptive"))
+data_mcc$Skenario <- paste("Skenario", data_mcc$Skenario)
+g_mcc <- ggplot(data_mcc, aes(MCC, Model, colour = Pendekatan, shape = Pendekatan)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_point(size = 2.8) +
+  facet_wrap(~ Skenario, nrow = 1) +
+  scale_colour_manual(values = warna_pendekatan) + scale_shape_manual(values = c(Static = 16, Adaptive = 17)) +
+  labs(x = "MCC pada data uji", y = NULL, colour = NULL, shape = NULL) + tema
+g_mcc
+simpan_gambar(g_mcc, "IV_3_mcc_semua_model", tinggi = 3.8)
+```
+
+**Grafik akurasi semua model dan akurasi model mayoritas.**
+
+```{r gabung-grafik-akurasi, fig.height = 5}
+garis_mayoritas <- kinerja[kinerja$Model == "Mayoritas", c("Skenario", "Akurasi")]
+garis_mayoritas$Skenario <- paste("Skenario", garis_mayoritas$Skenario)
+g_akurasi <- ggplot(data_mcc, aes(Akurasi, Model, colour = Pendekatan, shape = Pendekatan)) +
+  geom_vline(data = garis_mayoritas, aes(xintercept = Akurasi), linetype = "dashed") +
+  geom_vline(xintercept = 0.5, linetype = "dotted") +
+  geom_point(size = 2.8) +
+  facet_wrap(~ Skenario, nrow = 1) +
+  scale_colour_manual(values = warna_pendekatan) + scale_shape_manual(values = c(Static = 16, Adaptive = 17)) +
+  labs(x = "Akurasi pada data uji", y = NULL, colour = NULL, shape = NULL) + tema
+g_akurasi
+simpan_gambar(g_akurasi, "IV_akurasi_vs_mayoritas", tinggi = 3.8)
+```
+
+## 8e. Fungsi uji permutasi
+
+Fungsi uji (subbab 2.5.5):
+
+* **Uji permutasi MCC** (persamaan 47): label data uji diacak `B_perm` kali terhadap prediksi yang tetap.
+  Satu arah: nilai-p = (1 + banyaknya MCC acak ≥ MCC model) / (B + 1).
+* **Uji permutasi berpasangan** (persamaan 48): prediksi dua model ditukar per hari dengan peluang 1/2.
+  Dua arah: nilai-p = (1 + banyaknya |D acak| ≥ |D|) / (B + 1).
+* Nilai-p dikoreksi Holm di dalam setiap kelompok uji (persamaan 49).
+
+```{r langkah-9-fungsi}
+uji_permutasi_mcc <- function(aktual, pred, B = B_perm) {
+  mcc_obs  <- mcc(aktual, pred)
+  mcc_acak <- replicate(B, mcc(sample(aktual), pred))
+  data.frame(MCC = mcc_obs, Rata_MCC_acak = mean(mcc_acak), Persentil_95_acak = quantile(mcc_acak, 0.95),
+             p = (1 + sum(mcc_acak >= mcc_obs - 1e-12)) / (B + 1))
+}
+
+uji_permutasi_berpasangan <- function(aktual, pred_a, pred_b, B = B_perm) {
+  D <- mcc(aktual, pred_a) - mcc(aktual, pred_b)
+  D_acak <- replicate(B, {
+    tukar <- sample(c(TRUE, FALSE), length(aktual), replace = TRUE)
+    mcc(aktual, ifelse(tukar, pred_b, pred_a)) - mcc(aktual, ifelse(tukar, pred_a, pred_b))
+  })
+  data.frame(MCC_A = mcc(aktual, pred_a), MCC_B = mcc(aktual, pred_b), D = D,
+             Hari_berbeda = sum(pred_a != pred_b),
+             p = (1 + sum(abs(D_acak) >= abs(D) - 1e-12)) / (B + 1))
+}
+
+tambah_holm <- function(tabel) {
+  tabel$p_Holm    <- p.adjust(tabel$p, "holm")
+  tabel$Keputusan <- keputusan(tabel$p_Holm)
+  rownames(tabel) <- NULL
+  tabel
+}
+```
+
+## 8f. Uji permutasi berpasangan: ensemble vs model individual (static)
+
+* H0: kinerja ensemble dan model individual sama. H1: berbeda.
+
+```{r uji-ensemble}
+set.seed(42)
+uji_ensemble <- data.frame()
+for (s in skenario) for (e in c("HV", "SV", "STK")) for (m in nama_model) {
+  uji_ensemble <- rbind(uji_ensemble, data.frame(Skenario = s, Model_A = e, Model_B = m,
+                        uji_permutasi_berpasangan(y_uji[[s]], kelas("Static", s, e), kelas("Static", s, m))))
+}
+uji_ensemble <- tambah_holm(uji_ensemble)
+kable(uji_ensemble, digits = 4, caption = "Uji permutasi berpasangan: ensemble vs model individual (static)")
+simpan_tabel(uji_ensemble, "9b_uji_ensemble_vs_individual")
+cat("H0 ditolak sebelum koreksi:", sum(uji_ensemble$p < alpha), "| setelah Holm:", sum(uji_ensemble$p_Holm < alpha), "dari", nrow(uji_ensemble), "\n")
+```
+
+---
+
+# Langkah 9. Uji permutasi MCC: apakah model lebih baik daripada kebetulan? (subbab 4.7)
+
+* H0: prediksi model saling bebas dengan label aktual. H1: MCC model lebih besar daripada yang dapat terjadi karena kebetulan.
+
+```{r uji-permutasi-mcc}
+set.seed(42)
+uji_mcc <- data.frame()
+for (pd in c("Static", "Adaptive")) for (s in skenario) for (m in semua_model) {
+  uji_mcc <- rbind(uji_mcc, data.frame(Pendekatan = pd, Skenario = s, Model = m,
+                                       uji_permutasi_mcc(y_uji[[s]], kelas(pd, s, m))))
+}
+uji_mcc <- tambah_holm(uji_mcc)
+kable(uji_mcc, digits = 4, caption = "Uji permutasi MCC (B = 9.999)")
+simpan_tabel(uji_mcc, "9a_uji_permutasi_MCC")
+cat("H0 ditolak sebelum koreksi:", sum(uji_mcc$p < alpha), "| setelah Holm:", sum(uji_mcc$p_Holm < alpha), "dari", nrow(uji_mcc), "\n")
+```
+
+**Grafik nilai p uji permutasi MCC.**
+
+```{r grafik-p-permutasi, fig.height = 5}
+data_p <- uji_mcc
+data_p$Model <- factor(data_p$Model, levels = rev(semua_model))
+data_p$Pendekatan <- factor(data_p$Pendekatan, levels = c("Static", "Adaptive"))
+data_p$Skenario <- paste("Skenario", data_p$Skenario)
+g_p <- ggplot(data_p, aes(p, Model, colour = Pendekatan, shape = Pendekatan)) +
+  geom_vline(xintercept = alpha, linetype = "dashed") +
+  geom_point(size = 2.8) +
+  facet_wrap(~ Skenario, nrow = 1) +
+  scale_x_continuous(limits = c(0, 1), breaks = c(0.05, 0.5, 1)) +
+  scale_colour_manual(values = warna_pendekatan) + scale_shape_manual(values = c(Static = 16, Adaptive = 17)) +
+  labs(x = "Nilai p uji permutasi MCC (sebelum koreksi Holm)", y = NULL, colour = NULL, shape = NULL) + tema
+g_p
+simpan_gambar(g_p, "IV_p_permutasi_mcc", tinggi = 3.8)
+```
+
+---
+
+# Langkah 10. Pengaruh awal periode data latih: uji antarskenario (subbab 4.8)
+
+* Dibandingkan pada periode uji bersama (= periode uji C, 47 hari).
+* H0: kinerja model sama antara dua skenario. H1: berbeda.
+
+```{r uji-skenario}
+kelas_bersama  <- function(s, m) kelas("Static", s, m)[match(uji_bersama, baris_uji[[s]])]
+aktual_bersama <- Y[uji_bersama]
+
+set.seed(42)
+uji_skenario <- data.frame()
+for (m in semua_model) for (pasangan in list(c("A", "B"), c("A", "C"), c("B", "C"))) {
+  uji_skenario <- rbind(uji_skenario, data.frame(Model = m, Pasangan = paste(pasangan, collapse = "-"),
+                        uji_permutasi_berpasangan(aktual_bersama, kelas_bersama(pasangan[1], m), kelas_bersama(pasangan[2], m))))
+}
+uji_skenario <- tambah_holm(uji_skenario)
+kable(uji_skenario, digits = 4, caption = "Uji permutasi berpasangan antarskenario (periode uji C)")
+simpan_tabel(uji_skenario, "9c_uji_antarskenario")
+cat("H0 ditolak sebelum koreksi:", sum(uji_skenario$p < alpha), "| setelah Holm:", sum(uji_skenario$p_Holm < alpha), "dari", nrow(uji_skenario), "\n")
+```
+
+---
+
+# Langkah 11. Perbandingan pendekatan static dan adaptive (subbab 4.9)
+
+## 11a. Uji permutasi berpasangan: adaptive vs static
+
+* H0: kinerja pendekatan adaptive dan static sama. H1: berbeda.
+
+```{r uji-adaptive}
+set.seed(42)
+uji_adaptive <- data.frame()
+for (s in skenario) for (m in semua_model) {
+  uji_adaptive <- rbind(uji_adaptive, data.frame(Skenario = s, Model = m,
+                        uji_permutasi_berpasangan(y_uji[[s]], kelas("Adaptive", s, m), kelas("Static", s, m))))
+}
+names(uji_adaptive)[names(uji_adaptive) == "MCC_A"] <- "MCC_adaptive"
+names(uji_adaptive)[names(uji_adaptive) == "MCC_B"] <- "MCC_static"
+uji_adaptive <- tambah_holm(uji_adaptive)
+kable(uji_adaptive, digits = 4, caption = "Uji permutasi berpasangan adaptive vs static")
+simpan_tabel(uji_adaptive, "9d_uji_adaptive_vs_static")
+cat("H0 ditolak sebelum koreksi:", sum(uji_adaptive$p < alpha), "| setelah Holm:", sum(uji_adaptive$p_Holm < alpha), "dari", nrow(uji_adaptive), "\n")
+```
+
+## 11b. Akurasi bergulir static dan adaptive
+
+Akurasi bergulir 20 hari (persamaan 24) untuk soft voting, static dan adaptive.
+
+```{r gabung-bergulir, fig.height = 6}
+data_grafik <- data.frame()
+for (s in skenario) {
+  for (pd in c("Static", "Adaptive")) {
+    benar <- as.numeric(kelas(pd, s, "SV") == y_uji[[s]])
+    data_grafik <- rbind(data_grafik, data.frame(Skenario = paste("Skenario", s), Pendekatan = pd,
+                         Tanggal = data_model$tanggal[baris_uji[[s]]],
+                         Akurasi = rollmeanr(benar, 20, fill = NA)))
+  }
+}
+data_grafik$Pendekatan <- factor(data_grafik$Pendekatan, levels = c("Static", "Adaptive"))
+g_bergulir <- ggplot(na.omit(data_grafik), aes(Tanggal, Akurasi, colour = Pendekatan, linetype = Pendekatan)) +
+  geom_line(linewidth = 0.7) + geom_hline(yintercept = 0.5, linetype = "dotted") +
+  facet_wrap(~ Skenario, ncol = 1) +
+  scale_colour_manual(values = warna_pendekatan) + scale_linetype_manual(values = c(Static = "solid", Adaptive = "longdash")) +
+  labs(x = "Tanggal", y = "Akurasi bergulir 20 hari (soft voting)", colour = NULL, linetype = NULL) + tema
+g_bergulir
+simpan_gambar(g_bergulir, "IV_4_akurasi_bergulir", tinggi = 5.5)
+
+ringkas_bergulir <- aggregate(Akurasi ~ Skenario + Pendekatan, data = na.omit(data_grafik),
+                              FUN = function(a) c(Minimum = min(a), Maksimum = max(a)))
+ringkas_bergulir <- do.call(data.frame, ringkas_bergulir)
+kable(ringkas_bergulir, digits = 3, caption = "Rentang akurasi bergulir 20 hari")
+simpan_tabel(ringkas_bergulir, "8_akurasi_bergulir")
+```
+
+## 11c. Kinerja dan uji pada kelompok volatilitas
+
+**Akurasi dan MCC per kelompok** (tertil vol20 periode uji), static dan adaptive.
+
+```{r kelompok-kinerja}
+kinerja_kelompok <- data.frame()
+for (pd in c("Static", "Adaptive")) for (s in skenario) for (m in semua_model) for (k in c("Rendah", "Sedang", "Tinggi")) {
+  pilih <- kelompok_uji[[s]] == k
+  pred  <- kelas(pd, s, m)[pilih]
+  akt   <- y_uji[[s]][pilih]
+  kinerja_kelompok <- rbind(kinerja_kelompok, data.frame(Pendekatan = pd, Skenario = s, Model = m, Kelompok = k,
+                            n = sum(pilih), Persen_bullish = 100 * mean(akt),
+                            Akurasi = mean(pred == akt), MCC = mcc(akt, pred)))
+}
+kable(kinerja_kelompok[kinerja_kelompok$Skenario == "A", ], digits = 4, row.names = FALSE,
+      caption = "Kinerja per kelompok volatilitas (skenario A)")
+simpan_tabel(kinerja_kelompok, "9e_kinerja_per_kelompok")
+
+data_kel <- kinerja_kelompok[kinerja_kelompok$Model %in% c("LR", "XGB", "SV", "STK"), ]
+data_kel$Pendekatan <- factor(data_kel$Pendekatan, levels = c("Static", "Adaptive"))
+data_kel$Kelompok <- factor(data_kel$Kelompok, levels = c("Rendah", "Sedang", "Tinggi"))
+data_kel$Model <- factor(data_kel$Model, levels = c("LR", "XGB", "SV", "STK"))
+data_kel$Skenario <- paste("Skenario", data_kel$Skenario)
+g_kel <- ggplot(data_kel, aes(Kelompok, Akurasi, fill = Pendekatan)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "black", linewidth = 0.2) +
+  geom_hline(yintercept = 0.5, linetype = "dotted") +
+  facet_grid(Model ~ Skenario) +
+  scale_fill_manual(values = c(Static = "#0B3C8C", Adaptive = "#F0B37E")) +
+  labs(x = "Kelompok volatilitas", y = "Akurasi", fill = NULL) + tema
+g_kel
+simpan_gambar(g_kel, "IV_5_akurasi_kelompok_volatilitas", tinggi = 6)
+```
+
+**Uji homogenitas khi-kuadrat** (persamaan 50).
+
+* H0: peluang prediksi benar sama pada kelompok rendah, sedang, tinggi. H1: berbeda pada sekurang-kurangnya satu kelompok.
+
+```{r kelompok-khi}
+uji_kelompok <- data.frame()
+for (pd in c("Static", "Adaptive")) for (s in skenario) for (m in semua_model) {
+  benar <- factor(kelas(pd, s, m) == y_uji[[s]], levels = c(TRUE, FALSE))
+  tab   <- table(kelompok_uji[[s]], benar)
+  u     <- suppressWarnings(chisq.test(tab))
+  akurasi <- tab[, "TRUE"] / rowSums(tab)
+  uji_kelompok <- rbind(uji_kelompok, data.frame(Pendekatan = pd, Skenario = s, Model = m,
+                        Akurasi_rendah = akurasi["Rendah"], Akurasi_sedang = akurasi["Sedang"],
+                        Akurasi_tinggi = akurasi["Tinggi"], Khi_kuadrat = unname(u$statistic),
+                        E_minimum = min(u$expected), p = u$p.value))
+}
+uji_kelompok <- tambah_holm(uji_kelompok)
+kable(uji_kelompok, digits = 4, caption = "Uji homogenitas khi-kuadrat antarkelompok volatilitas")
+simpan_tabel(uji_kelompok, "9e_uji_khi_kuadrat_kelompok")
+cat("H0 ditolak sebelum koreksi:", sum(uji_kelompok$p < alpha), "| setelah Holm:", sum(uji_kelompok$p_Holm < alpha), "dari", nrow(uji_kelompok), "\n")
+```
+
+**Adaptive vs static di setiap kelompok volatilitas** (uji permutasi berpasangan pada hari-hari kelompok tersebut).
+
+```{r kelompok-adaptive}
+set.seed(42)
+uji_adaptive_kelompok <- data.frame()
+for (s in skenario) for (m in semua_model) for (k in c("Rendah", "Sedang", "Tinggi")) {
+  pilih <- kelompok_uji[[s]] == k
+  uji_adaptive_kelompok <- rbind(uji_adaptive_kelompok, data.frame(Skenario = s, Model = m, Kelompok = k, n = sum(pilih),
+    uji_permutasi_berpasangan(y_uji[[s]][pilih], kelas("Adaptive", s, m)[pilih], kelas("Static", s, m)[pilih])))
+}
+names(uji_adaptive_kelompok)[names(uji_adaptive_kelompok) == "MCC_A"] <- "MCC_adaptive"
+names(uji_adaptive_kelompok)[names(uji_adaptive_kelompok) == "MCC_B"] <- "MCC_static"
+uji_adaptive_kelompok <- tambah_holm(uji_adaptive_kelompok)
+kable(uji_adaptive_kelompok, digits = 4, caption = "Adaptive vs static per kelompok volatilitas")
+simpan_tabel(uji_adaptive_kelompok, "9e_uji_adaptive_per_kelompok")
+cat("H0 ditolak sebelum koreksi:", sum(uji_adaptive_kelompok$p < alpha), "| setelah Holm:", sum(uji_adaptive_kelompok$p_Holm < alpha), "dari", nrow(uji_adaptive_kelompok), "\n")
+```
+
+---
+
+# Langkah 12. Variabel yang berhubungan dengan arah pergerakan harga (subbab 4.10)
+
+## 12a. Uji Wald, uji rasio kemungkinan, dan odds ratio (persamaan 51–54)
+
+* Regresi logistik **tanpa penalti** pada data latih, X distandardisasi.
+* Uji Wald tiap koefisien (H0: β = 0), koreksi Holm atas 20 koefisien di setiap skenario.
+* Uji rasio kemungkinan model keseluruhan (H0: semua β = 0) dan pseudo-R² McFadden.
+
+```{r wald}
+wald_koef  <- data.frame()
+wald_model <- data.frame()
+for (s in skenario) {
+  model_penuh <- model_lr_static[[s]]                          # model yang sama dengan LR static
+  model_nol   <- glm(Y ~ 1, data = data_latih[[s]], family = binomial)
+
+  k <- summary(model_penuh)$coefficients[-1, ]                # buang intersep
+  wald_koef <- rbind(wald_koef, data.frame(
+    Skenario = s, Variabel = rownames(k), Koefisien = k[, 1], SE = k[, 2], z = k[, 3], p = k[, 4],
+    p_Holm = p.adjust(k[, 4], "holm"), Odds_ratio = exp(k[, 1]),
+    OR_bawah = exp(k[, 1] - 1.96 * k[, 2]), OR_atas = exp(k[, 1] + 1.96 * k[, 2])))
+
+  G <- model_nol$deviance - model_penuh$deviance               # statistik rasio kemungkinan
+  wald_model <- rbind(wald_model, data.frame(
+    Skenario = s, n = nrow(data_latih[[s]]), logLik_nol = as.numeric(logLik(model_nol)),
+    logLik_penuh = as.numeric(logLik(model_penuh)), G = G, df = 20,
+    p = pchisq(G, 20, lower.tail = FALSE),
+    Pseudo_R2 = 1 - model_penuh$deviance / model_nol$deviance, AIC = AIC(model_penuh)))
+}
+wald_koef$Keputusan  <- keputusan(wald_koef$p_Holm)
+wald_model$Keputusan <- keputusan(wald_model$p)
+rownames(wald_koef) <- NULL
+kable(wald_model, digits = 4, row.names = FALSE, caption = "Uji rasio kemungkinan dan pseudo-R² McFadden")
+kable(wald_koef,  digits = 4, caption = "Koefisien, uji Wald, dan odds ratio")
+simpan_tabel(wald_model, "10a_uji_rasio_kemungkinan")
+simpan_tabel(wald_koef, "10a_uji_wald_odds_ratio")
+cat("Koefisien dengan p < 0,05 sebelum koreksi:\n")
+print(wald_koef[wald_koef$p < alpha, c("Skenario", "Variabel", "Koefisien", "p", "p_Holm", "Odds_ratio")])
+```
+
+**Grafik odds ratio dan selang kepercayaan 95% skenario A.**
+
+```{r grafik-odds-ratio, fig.height = 5}
+data_or <- wald_koef[wald_koef$Skenario == "A", ]
+data_or$Variabel <- reorder(data_or$Variabel, data_or$Odds_ratio)
+data_or$Uji_Wald <- ifelse(data_or$p < alpha, "p < 0,05 (sebelum koreksi Holm)", "p > 0,05")
+g_or <- ggplot(data_or, aes(Odds_ratio, Variabel, colour = Uji_Wald)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_errorbar(aes(xmin = OR_bawah, xmax = OR_atas), width = 0.3, orientation = "y") +
+  geom_point(size = 2.2) +
+  scale_x_log10() +
+  scale_colour_manual(values = c("p < 0,05 (sebelum koreksi Holm)" = "#D55E00", "p > 0,05" = "#0B3C8C")) +
+  labs(x = "Odds ratio dan selang kepercayaan 95% (skala log)", y = NULL, colour = NULL) + tema
+g_or
+simpan_gambar(g_or, "IV_odds_ratio_A", tinggi = 5)
+```
+
+## 12b. Variable importance
+
+**Importance permutasi** (persamaan 55) untuk ketujuh model static pada data uji: nilai satu variabel X
+diacak, lalu penurunan akurasi dicatat. Pengacakan diulang 20 kali dan hasilnya dirata-rata agar tidak
+bergantung pada satu kali pengacakan.
+
+```{r importance-permutasi}
+# peluang ketujuh model static untuk suatu data uji skenario s
+peluang_static_baru <- function(s, data) {
+  p_lr  <- predict(model_lr_static[[s]], data, type = "response")
+  p_rf  <- predict(model_rf_static[[s]], data)$predictions[, "1"]
+  p_svm <- attr(predict(model_svm_static[[s]], data, probability = TRUE), "probabilities")[, "1"]
+  p_xgb <- peluang_xgb(model_xgb_static[[s]], data)
+  p_hv  <- ((p_lr > 0.5) + (p_rf > 0.5) + (p_svm > 0.5) + (p_xgb > 0.5)) / 4
+  p_sv  <- (p_lr + p_rf + p_svm + p_xgb) / 4
+  p_stk <- predict(meta_static[[s]], data.frame(LR = p_lr, RF = p_rf, SVM = p_svm, XGB = p_xgb), type = "response")
+  cbind(LR = p_lr, RF = p_rf, SVM = p_svm, XGB = p_xgb, HV = p_hv, SV = p_sv, STK = p_stk)
+}
+
+set.seed(42)
+ulang <- 20
+imp_permutasi <- data.frame()
+for (s in skenario) {
+  uji <- data_uji[[s]]
+  akurasi_asli <- colMeans((peluang_static_baru(s, uji) > 0.5) == y_uji[[s]])
+  for (v in nama_x) {
+    akurasi_acak <- matrix(NA, ulang, length(semua_model), dimnames = list(NULL, semua_model))
+    for (u in 1:ulang) {
+      uji_acak <- uji
+      uji_acak[[v]] <- sample(uji_acak[[v]])
+      akurasi_acak[u, ] <- colMeans((peluang_static_baru(s, uji_acak) > 0.5) == y_uji[[s]])
+    }
+    imp_permutasi <- rbind(imp_permutasi, data.frame(Skenario = s, Variabel = v,
+                           t(akurasi_asli - colMeans(akurasi_acak))))
+  }
+}
+rownames(imp_permutasi) <- NULL
+kable(imp_permutasi[imp_permutasi$Skenario == "A", ], digits = 4, row.names = FALSE,
+      caption = "Importance permutasi (penurunan akurasi), skenario A")
+simpan_tabel(imp_permutasi, "10b_importance_permutasi")
+```
+
+**Importance Gini random forest** (persamaan 56) dan **importance gain XGBoost** (persamaan 57),
+dinormalkan agar jumlahnya 1 sehingga urutannya dapat dibandingkan.
+
+```{r importance-gini-gain}
+imp_model <- data.frame()
+for (s in skenario) {
+  gini <- model_rf_static[[s]]$variable.importance
+  gain_tabel <- xgb.importance(model = model_xgb_static[[s]])
+  gain <- setNames(rep(0, 20), nama_x)
+  gain[gain_tabel$Feature] <- gain_tabel$Gain
+  imp_model <- rbind(imp_model, data.frame(Skenario = s, Variabel = nama_x,
+                     Gini_RF = as.numeric(gini[nama_x] / sum(gini)), Gain_XGB = as.numeric(gain[nama_x])))
+}
+kable(imp_model[imp_model$Skenario == "A", ], digits = 4, row.names = FALSE, caption = "Importance Gini RF dan gain XGBoost, skenario A")
+simpan_tabel(imp_model, "10b_importance_gini_gain")
+
+# Peringkat variabel (1 = paling penting) pada skenario A
+peringkat <- data.frame(Variabel = nama_x)
+iA <- imp_permutasi[imp_permutasi$Skenario == "A", ]
+mA <- imp_model[imp_model$Skenario == "A", ]
+for (m in semua_model) peringkat[[paste0("Perm_", m)]] <- rank(-iA[[m]], ties.method = "min")
+peringkat$Gini_RF  <- rank(-mA$Gini_RF, ties.method = "min")
+peringkat$Gain_XGB <- rank(-mA$Gain_XGB, ties.method = "min")
+peringkat$Rata_peringkat <- rowMeans(peringkat[, -1])
+peringkat <- peringkat[order(peringkat$Rata_peringkat), ]
+kable(peringkat, digits = 2, row.names = FALSE, caption = "Peringkat variable importance skenario A")
+simpan_tabel(peringkat, "10b_peringkat_importance_A")
+
+data_imp <- rbind(
+  data.frame(Variabel = mA$Variabel, Ukuran = "Gini random forest", Nilai = mA$Gini_RF),
+  data.frame(Variabel = mA$Variabel, Ukuran = "Gain XGBoost", Nilai = mA$Gain_XGB),
+  data.frame(Variabel = iA$Variabel, Ukuran = "Permutasi soft voting", Nilai = iA$SV))
+data_imp$Variabel <- factor(data_imp$Variabel, levels = rev(peringkat$Variabel))
+data_imp$Ukuran <- factor(data_imp$Ukuran, levels = c("Gini random forest", "Gain XGBoost", "Permutasi soft voting"))
+g_imp <- ggplot(data_imp, aes(Nilai, Variabel)) +
+  geom_col(fill = "#0B3C8C", width = 0.7) + geom_vline(xintercept = 0) +
+  facet_wrap(~ Ukuran, scales = "free_x") +
+  labs(x = "Nilai importance", y = NULL) + tema
+g_imp
+simpan_gambar(g_imp, "IV_6_variable_importance", tinggi = 5.5)
+```
+
+## 12c. Nilai SHAP XGBoost (persamaan 58)
+
+Rata-rata |SHAP| pada data uji menunjukkan seberapa besar setiap variabel dipakai XGBoost (bukan sebab-akibat).
+
+```{r shap, fig.height = 5}
+shap <- data.frame(Variabel = nama_x)
+shap_arah <- data.frame(Variabel = nama_x)
+for (s in skenario) {
+  Z <- as.matrix(data_uji[[s]][, -1])
+  nilai_shap <- predict(model_xgb_static[[s]], xgb.DMatrix(Z), predcontrib = TRUE)
+  shap[[s]] <- colMeans(abs(nilai_shap[, nama_x]))
+  # korelasi nilai variabel dengan nilai SHAP-nya: positif = nilai besar menaikkan peluang bullish
+  shap_arah[[s]] <- sapply(nama_x, function(v) suppressWarnings(cor(Z[, v], nilai_shap[, v])))
+}
+shap <- shap[order(-shap$A), ]
+kable(shap, digits = 5, row.names = FALSE, caption = "Rata-rata |SHAP| (log-odds)")
+simpan_tabel(shap, "10c_shap")
+simpan_tabel(shap_arah, "10c_shap_arah")
+
+g_shap <- ggplot(head(shap, 10), aes(A, reorder(Variabel, A))) +
+  geom_col(fill = "#0B3C8C", width = 0.7) +
+  labs(x = "Rata-rata |SHAP| XGBoost, skenario A (log-odds)", y = NULL) + tema
+g_shap
+simpan_gambar(g_shap, "IV_7_shap", tinggi = 3.8)
+```
+
+## 12d. Uji kepekaan tanpa tick volume
+
+Model static diulang tanpa relvol dan dlogvol karena level tick volume berubah sejak Desember 2025.
+
+```{r kepekaan}
+kepekaan <- data.frame()
+for (s in skenario) for (m in nama_model) {
+  aktual <- y_uji[[s]]
+  pred_tv <- as.integer(peluang_tanpa_tv[[s]][, m] > 0.5)
+  kepekaan <- rbind(kepekaan, data.frame(
+    Skenario = s, Model = m,
+    Akurasi_dengan = mean(kelas("Static", s, m) == aktual), Akurasi_tanpa = mean(pred_tv == aktual),
+    MCC_dengan = mcc(aktual, kelas("Static", s, m)), MCC_tanpa = mcc(aktual, pred_tv)))
+}
+kepekaan$Selisih_MCC <- kepekaan$MCC_tanpa - kepekaan$MCC_dengan
+kable(kepekaan, digits = 4, row.names = FALSE, caption = "Uji kepekaan tanpa tick volume")
+simpan_tabel(kepekaan, "10d_kepekaan_tanpa_tick_volume")
+```
+
+---
+
+# Langkah 13. Ilustrasi evaluasi ekonomi (subbab 4.11)
+
+Return harian: R = d × ln(Close/Open) − spread/Open, dengan d = +1 (prediksi bullish) atau −1 (bearish).
+Tanpa slippage, swap, leverage. Bukan rekomendasi transaksi.
+
+```{r ekonomi, fig.height = 6}
+ekonomi <- data.frame()
+data_kumulatif <- data.frame()
+for (s in skenario) {
+  u <- baris_uji[[s]]
+  O1 <- data_model$open_besok[u]
+  C1 <- data_model$close_besok[u]
+  biaya <- data_model$spread_besok[u] * 0.01 / O1          # spread dalam dolar / open
+  return_harian <- function(pred) ifelse(pred == 1, 1, -1) * log(C1 / O1) - biaya
+
+  for (pd in c("Static", "Adaptive")) for (m in semua_model) {
+    R <- return_harian(kelas(pd, s, m))
+    ekonomi <- rbind(ekonomi, data.frame(Pendekatan = pd, Skenario = s, Model = m,
+                                         Return_kumulatif = sum(R), Persen_hari_untung = 100 * mean(R > 0)))
+  }
+  R_mayoritas <- return_harian(rep(1, length(u)))
+  ekonomi <- rbind(ekonomi,
+    data.frame(Pendekatan = "Pembanding", Skenario = s, Model = "Selalu bullish (mayoritas)",
+               Return_kumulatif = sum(R_mayoritas), Persen_hari_untung = 100 * mean(R_mayoritas > 0)))
+
+  data_kumulatif <- rbind(data_kumulatif,
+    data.frame(Skenario = paste("Skenario", s), Tanggal = data_model$tanggal[u], Strategi = "Soft voting static",
+               Nilai = cumsum(return_harian(kelas("Static", s, "SV")))),
+    data.frame(Skenario = paste("Skenario", s), Tanggal = data_model$tanggal[u], Strategi = "Selalu bullish",
+               Nilai = cumsum(R_mayoritas)))
+}
+kable(ekonomi, digits = 4, row.names = FALSE, caption = "Ilustrasi evaluasi ekonomi (log return kumulatif)")
+simpan_tabel(ekonomi, "11_evaluasi_ekonomi")
+
+g_kum <- ggplot(data_kumulatif, aes(Tanggal, Nilai, colour = Strategi, linetype = Strategi)) +
+  geom_line(linewidth = 0.7) + geom_hline(yintercept = 0, linetype = "dotted") +
+  facet_wrap(~ Skenario, ncol = 1, scales = "free_x") +
+  scale_colour_manual(values = c("Soft voting static" = "#0B3C8C", "Selalu bullish" = "#D55E00")) +
+  scale_linetype_manual(values = c("Soft voting static" = "solid", "Selalu bullish" = "longdash")) +
+  labs(x = "Tanggal", y = "Log return kumulatif", colour = NULL, linetype = NULL) + tema
+g_kum
+simpan_gambar(g_kum, "IV_8_return_kumulatif", tinggi = 5.5)
+```
+
+---
+
+# Langkah 14. Ringkasan dan penyimpanan hasil
+
+```{r ringkasan}
+ringkasan <- data.frame(
+  Uji = c("Kolmogorov-Smirnov (distribusi X latih vs uji)",
+          "Permutasi MCC (model vs kebetulan)",
+          "Permutasi berpasangan: ensemble vs individual",
+          "Permutasi berpasangan: antarskenario",
+          "Permutasi berpasangan: adaptive vs static",
+          "Khi-kuadrat: homogenitas antarkelompok volatilitas",
+          "Permutasi berpasangan: adaptive vs static per kelompok",
+          "Rasio kemungkinan (model keseluruhan)",
+          "Wald (koefisien)"),
+  Jumlah_uji = c(nrow(uji_ks), nrow(uji_mcc), nrow(uji_ensemble), nrow(uji_skenario), nrow(uji_adaptive),
+                 nrow(uji_kelompok), nrow(uji_adaptive_kelompok), nrow(wald_model), nrow(wald_koef)),
+  p_kurang_0.05 = c(sum(uji_ks$p < alpha), sum(uji_mcc$p < alpha), sum(uji_ensemble$p < alpha),
+                    sum(uji_skenario$p < alpha), sum(uji_adaptive$p < alpha), sum(uji_kelompok$p < alpha),
+                    sum(uji_adaptive_kelompok$p < alpha), sum(wald_model$p < alpha), sum(wald_koef$p < alpha)),
+  H0_ditolak_Holm = c(sum(uji_ks$p_Holm < alpha), sum(uji_mcc$p_Holm < alpha), sum(uji_ensemble$p_Holm < alpha),
+                      sum(uji_skenario$p_Holm < alpha), sum(uji_adaptive$p_Holm < alpha),
+                      sum(uji_kelompok$p_Holm < alpha), sum(uji_adaptive_kelompok$p_Holm < alpha),
+                      sum(wald_model$p < alpha), sum(wald_koef$p_Holm < alpha)))
+kable(ringkasan, caption = "Ringkasan uji hipotesis (uji rasio kemungkinan tanpa koreksi Holm)")
+simpan_tabel(ringkasan, "12_ringkasan_uji")
+
+terbaik <- kinerja[kinerja$Pendekatan != "Pembanding", ]
+terbaik <- terbaik[order(-terbaik$MCC), c("Pendekatan", "Skenario", "Model", "Akurasi", "MCC")]
+kable(head(terbaik, 5), digits = 4, row.names = FALSE, caption = "Lima hasil MCC tertinggi")
+```
+
+**Menyimpan semua tabel ke satu berkas Excel** (satu lembar per tabel, judul kolom tebal, baris judul dibekukan).
+
+```{r simpan-excel}
+wb <- createWorkbook()
+gaya_judul <- createStyle(textDecoration = "bold", fgFill = "#D9E1F2", border = "Bottom")
+for (nama in names(tabel_excel)) {
+  lembar <- substr(nama, 1, 31)                     # nama lembar Excel maksimal 31 karakter
+  addWorksheet(wb, lembar)
+  writeData(wb, lembar, tabel_excel[[nama]], headerStyle = gaya_judul)
+  freezePane(wb, lembar, firstRow = TRUE)
+  setColWidths(wb, lembar, cols = 1:ncol(tabel_excel[[nama]]), widths = "auto")
+}
+saveWorkbook(wb, "hasil_v7/Hasil_Analisis_Skripsi_XAUUSD.xlsx", overwrite = TRUE)
+saveRDS(tabel_excel, "hasil_v7/hasil_analisis.rds")
+cat("Tersimpan", length(tabel_excel), "tabel di hasil_v7/Hasil_Analisis_Skripsi_XAUUSD.xlsx\n")
+```
+
+```{r sesi}
+sessionInfo()
+```
