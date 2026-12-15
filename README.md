@@ -10,10 +10,13 @@ Kode R untuk skripsi Program Studi Statistika, Universitas AKPRIND Indonesia. Pe
 |---|---|
 | [`Analisis_Skripsi_XAUUSD_Harian_v7_Permutasi.md`](Analisis_Skripsi_XAUUSD_Harian_v7_Permutasi.md) | **Kode beserta seluruh output** (tabel dan grafik), hasil Knit di RStudio; buka berkas ini untuk melihat hasil analisis |
 | `Analisis_Skripsi_XAUUSD_Harian_v7_Permutasi.Rmd` | Seluruh kode analisis, Langkah 1–14, dengan urutan yang sama dengan Bab IV |
-| `Data_Mentah_Skripsi_XAUUSD_Harian.xlsx` | Data harian XAU/USD, EUR/USD, USD/JPY (MetaTrader 5) dan imbal hasil riil US Treasury |
 | `hasil_v7/Hasil_Analisis_Skripsi_XAUUSD.xlsx` | Semua tabel hasil, satu sheet per tabel |
 | `hasil_v7/hasil_analisis.rds` | Tabel hasil dalam format R |
 | `hasil_v7/gambar/` | Grafik Bab IV (PNG, 300 dpi) |
+
+## Data
+
+Data mentah (`Data_Mentah_Skripsi_XAUUSD_Harian.xlsx`: data harian XAU/USD, EUR/USD, dan USD/JPY dari MetaTrader 5 serta imbal hasil riil US Treasury) tidak disertakan di repositori ini. Untuk menjalankan ulang analisis, letakkan berkas tersebut satu folder dengan berkas Rmd.
 
 ## Cara menjalankan
 
